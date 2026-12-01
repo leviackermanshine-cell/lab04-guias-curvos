@@ -1,0 +1,197 @@
+###########################################################################
+# Lab 04 - Parte A (MODE-FDE) | item (vi): varredura do raio R = 1 ... 10 um
+# VERSÃO 2 - correções dos problemas 1 e 2
+#
+# Para cada R:
+#   1) ajusta a janela FDE (o centro de curvatura precisa ficar FORA da
+#      região; senão o solver aumenta o raio sozinho);
+#   2) calcula os modos RETOS na MESMA malha e guarda no DECK;
+#   3) liga "bent waveguide" e calcula os modos curvos, com UMA BUSCA PARA
+#      CADA POLARIZAÇÃO, perto do neff do modo reto correspondente;
+#   4) escolhe o modo curvo de maior overlap com o reto (TE0 e TM0);
+#   5) confere se o modo é confiável (eta > 0,5) e calcula a perda total
+#      pela Eq. (1), separando descasamento e radiação.
+# No fim: gráficos TE0 e TM0 + arquivos .mat e .txt com os resultados.
+#
+# O que mudou em relação à versão 1:
+#   - "number of trial modes" de 8 para 20;
+#   - busca dos modos curvos perto do neff do modo reto (antes: perto do
+#     índice do Si), separada para TE0 e TM0  -> corrige o TM0 que não era
+#     encontrado (problema 2) e ajuda no R = 1 um (problema 1);
+#   - alpha_bend negativo (ruído numérico) é zerado;
+#   - matriz "ok" marca os pontos confiáveis (eta > 0,5);
+#   - o campo é desenhado só para os raios da lista Rplot.
+###########################################################################
+
+clear; switchtolayout; deleteall; cleardcard;
+
+lambda     = 1.55e-6;  w = 450e-9;  h_m = 220e-9;   # h_m: "h" é a constante de Planck no Lumerical!
+dmesh      = 10e-9;
+alpha_prop = 3;                       # dB/cm
+Rv         = (1:0.5:10)*1e-6;         # raios (m)
+NR         = length(Rv);              # serão 19 raios: 1; 1,5; 2; 2,5 ... 10 um
+Rplot      = [1; 1.5; 2; 5; 10]*1e-6; # raios em que o perfil do campo será desenhado
+mat_Si     = "Si (Silicon) - Palik";
+mat_SiO2   = "SiO2 (Glass) - Palik";
+
+# ------------------------- geometria -------------------------
+addrect; set("name","casca_SiO2");    # cria o retângulo e define o nome do OBJETO
+set("x",0); set("x span",10e-6);      # posição x = 0 e dimensão x (span) = 10 um
+set("y",0); set("y span",10e-6);      # posição y = 0 e dimensão y (span) = 10 um
+set("z",0); set("z span",10e-6);      # posição z = 0 e dimensão z (span) = 10 um
+
+set("material",mat_SiO2);             # define o material do objeto
+set("override mesh order from material database",1); # ignora o mesh order do banco de dados de materiais
+set("mesh order",3);                  # novo mesh order para o SiO2
+
+# Mesmo procedimento para o Si.
+# mesh order da casca = 3 e do núcleo = 2. Onde os dois se sobrepõem, o Lumerical
+# usa o objeto de MENOR mesh order -> o Si "ganha".
+addrect; set("name","nucleo_Si");
+set("x",0); set("x span",w); set("y",0); set("y span",h_m); set("z",0); set("z span",10e-6);
+set("material",mat_Si); set("override mesh order from material database",1); set("mesh order",2);
+
+# Adiciona a região de simulação FDE
+addfde;
+set("solver type","2D Z normal");     # seção transversal em xy, luz se propaga em z
+set("x",0);
+set("y",0);
+set("y span",3e-6);
+set("z",0);
+set("mesh cells y",round(3e-6/dmesh)); # 3 um / 10 nm = 300 células
+# O x span da região FDE é definido dentro do laço, pois muda com o raio.
+# Condições de contorno PML (em vez de metal): absorvem a radiação e permitem calcular a perda.
+set("x min bc","PML");
+set("x max bc","PML");
+set("y min bc","PML");
+set("y max bc","PML");
+
+# Configura a aba Eigensolver Analysis -> Modal analysis
+setanalysis("wavelength",lambda);
+setanalysis("number of trial modes",20);
+setanalysis("search","near n");
+setanalysis("use max index",1);       # para os modos RETOS: procura perto do índice do Si
+
+# ------------------------- vetores de resultado -------------------------
+# Matrizes de 19 linhas (uma por raio) e 2 colunas (TE0, TM0).
+# Exemplo: eta(2,2) é o overlap do TM0 para o segundo raio.
+labels = {"TE0","TM0"};
+refs   = {"TE0-stg-wgd","TM0-stg-wgd"};
+eta    = matrix(NR,2);   # overlap
+aB     = matrix(NR,2);   # alpha_bend (dB/cm)
+nB     = matrix(NR,2);   # neff curvo
+Lmis   = matrix(NR,2);   # -20log10(eta)
+Lrad   = matrix(NR,2);   # (alpha_bend + alpha_prop)*piR/2
+Ltot   = matrix(NR,2);   # perda total
+ok     = matrix(NR,2);   # 1 = modo encontrado e confiável, 0 = descartar
+
+# Laço de repetição para os raios
+for(k=1:NR){
+    R = Rv(k);
+    ?" -- Calculando R = " + num2str(R*1e6) + " um -- ";
+
+    # Janela de simulação FDE. Com a janela fixa em 3 um, para R pequeno
+    # (R < 1,5 um) o centro de curvatura (em x = -R) cairia dentro da região
+    # de simulação e o Lumerical aumentaria o raio sozinho. Por isso, para
+    # R pequeno, a janela encolhe para sx = 1,8*R (sx = 1,8; 2,7; depois 3 um).
+    sx = 3e-6;
+    if(1.8*R < sx) { sx = 1.8*R; }
+    switchtolayout;
+    select("FDE");
+    set("x span",sx); set("mesh cells x",round(sx/dmesh));   # mantém o passo de 10 nm
+
+    # ---------- modos retos (mesma malha) ----------
+    # Recalculados a cada raio, porque a janela (e a malha) muda.
+    # O overlap só é válido com os dois modos na mesma malha.
+    cleardcard;
+    setanalysis("bent waveguide",0);
+    setanalysis("use max index",1);
+    nm = findmodes;
+    iTE = 0; iTM = 0;
+    for(i=1:nm){
+        m = "FDE::data::mode" + num2str(i);
+        ne = getdata(m,"neff"); tef = getdata(m,"TE polarization fraction");
+        if(real(ne) > 1.5){
+            if((tef > 0.5) & (iTE == 0)) { iTE = i; }   # 1º quase-TE = TE0
+            if((tef < 0.5) & (iTM == 0)) { iTM = i; }   # 1º quase-TM = TM0
+        }
+    }
+    copydcard("mode" + num2str(iTE), "TE0-stg-wgd");   # guarda os modos no DECK
+    copydcard("mode" + num2str(iTM), "TM0-stg-wgd");
+    # neff dos modos retos: serão o "chute" da busca dos modos curvos
+    nref = [real(getdata("FDE::data::mode" + num2str(iTE),"neff"));
+            real(getdata("FDE::data::mode" + num2str(iTM),"neff"))];
+
+    # ---------- modos curvos: uma busca para cada polarização ----------
+    setanalysis("bent waveguide",1);
+    setanalysis("bend radius",R);
+    setanalysis("bend orientation",0);
+    setanalysis("use max index",0);          # desliga a busca perto do índice do Si
+
+    for(p=1:2){
+        setanalysis("n", nref(p));           # procura perto do neff do modo reto (TE0 ou TM0)
+        nm = findmodes;
+        if(nm < 1) {
+            ?"   " + labels{p} + ": nenhum modo curvo encontrado";
+        } else {
+            # overlap de cada modo encontrado com o modo reto; escolhe o maior
+            o = matrix(nm);
+            for(i=1:nm){ t = overlap("mode" + num2str(i), refs{p}); o(i) = t(1); }
+            j = find(o == max(o)); j = j(1);
+            m = "FDE::data::mode" + num2str(j);
+
+            eta(k,p) = o(j);
+            aB(k,p)  = getdata(m,"loss")/100;            # dB/m -> dB/cm
+            if(aB(k,p) < 0) { aB(k,p) = 0; }             # negativo = ruído numérico
+            nB(k,p)  = real(getdata(m,"neff"));
+            Lmis(k,p) = -20*log10(eta(k,p));             # 2 interfaces
+            Lrad(k,p) = (aB(k,p) + alpha_prop)*pi*R/2*100;  # comprimento da curva em cm
+            Ltot(k,p) = Lmis(k,p) + Lrad(k,p);
+
+            # trava de segurança: overlap baixo = modo errado
+            if(eta(k,p) > 0.5) {
+                ok(k,p) = 1;
+                ?"   " + labels{p} + ": neff=" + num2str(nB(k,p)) + " eta=" + num2str(eta(k,p)) +
+                 " aB=" + num2str(aB(k,p)) + " dB/cm L=" + num2str(Ltot(k,p)) + " dB";
+            } else {
+                ?"   " + labels{p} + ": eta baixo (" + num2str(eta(k,p)) + ") - modo provavelmente errado, ponto descartado";
+            }
+
+            # perfil do campo para os raios da lista Rplot
+            if(min(abs(Rplot - R)) < 1e-9){
+                x = getdata(m,"x"); y = getdata(m,"y");
+                E = sqrt(abs(pinch(getdata(m,"Ex")))^2 + abs(pinch(getdata(m,"Ey")))^2 + abs(pinch(getdata(m,"Ez")))^2);
+                image(x*1e6, y*1e6, E, "x (um)", "y (um)",
+                      labels{p} + " curvo R=" + num2str(R*1e6) + " um | neff=" + num2str(nB(k,p), "%.4f") + " | eta=" + num2str(eta(k,p), "%.4f"));
+            }
+        }
+    }
+}
+setanalysis("use max index",1);   # deixa a análise no estado padrão
+
+# ------------------------- gráficos -------------------------
+# Só os pontos confiáveis (ok = 1) entram nos gráficos.
+Ru = Rv*1e6;
+for(p=1:2){
+    idx = find(ok(:,p) == 1);
+    if(length(idx) > 0){
+        plot(Ru(idx), [Lmis(idx,p), Lrad(idx,p), Ltot(idx,p)], "R (um)", "perda (dB / curva de 90 graus)",
+             labels{p} + " - perda total pela Eq. (1)");
+        legend("descasamento -20log10(eta)", "radiação + propagação", "total");
+        plot(Ru(idx), log10(Ltot(idx,p)), "R (um)", "log10(perda total em dB)", labels{p} + " - perda total (escala log)");
+        plot(Ru(idx), eta(idx,p), "R (um)", "eta", labels{p} + " - overlap reto-curvo");
+    }
+}
+
+# ------------------------- salva resultados -------------------------
+matlabsave("lab04_A2_resultados.mat", Ru, eta, aB, nB, Lmis, Lrad, Ltot, ok);
+arq = "lab04_A2_resultados.txt";
+if(fileexists(arq)) { rm(arq); }
+write(arq, "R_um  ok_TE  eta_TE  aB_TE_dBcm  Lmis_TE  Lrad_TE  Ltot_TE  ok_TM  eta_TM  aB_TM_dBcm  Lmis_TM  Lrad_TM  Ltot_TM");
+for(k=1:NR){
+    write(arq, num2str(Ru(k)) + "  " + num2str(ok(k,1)) + "  " + num2str(eta(k,1)) + "  " + num2str(aB(k,1)) + "  " +
+               num2str(Lmis(k,1)) + "  " + num2str(Lrad(k,1)) + "  " + num2str(Ltot(k,1)) + "  " +
+               num2str(ok(k,2)) + "  " + num2str(eta(k,2)) + "  " + num2str(aB(k,2)) + "  " +
+               num2str(Lmis(k,2)) + "  " + num2str(Lrad(k,2)) + "  " + num2str(Ltot(k,2)));
+}
+?"Resultados salvos em lab04_A2_resultados.mat e .txt";
