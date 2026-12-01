@@ -8,9 +8,6 @@ em λ = 1550 nm, usando o Ansys Lumerical MODE (solvers FDE e varFDTD).
 ## Conteúdo
 - `parte_A_FDE/` – análise modal (FDE): modos do guia reto e curvo, overlap,
   varredura do raio de 1 a 10 µm e análise da orientação da curvatura.
-- `parte_B_varFDTD/` – propagação (varFDTD): curva circular (TE0 e TM0)
-  e comparação entre as curvas circular, Euler e Bézier.
-- `figuras/` – gráficos e mapas de campo.
 - `relatorio/` – relatório completo.
 
 ## Como rodar
